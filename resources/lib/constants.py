@@ -1,11 +1,11 @@
-APP_VERSION = '4.11.0-rc2-2025.07.10.0'
-CLIENT_VERSION = '10.1.0'
-SDK_VERSION = '6.0'
+APP_VERSION = '26.6.0+rc5-2026.04.21.0'
+CLIENT_VERSION = '19.0.0'
+SDK_VERSION = '7.0'
 EXPLORE_VERSION = 'v1.10'
 CLIENT_ID = 'disney-svod-3d9324fc'
 
 API_KEY = 'ZGlzbmV5JmFuZHJvaWQmMS4wLjA.bkeb0m230uUhv8qrAXuNu39tbE_mD5EEhM_NAcohjyA'
-CONFIG_URL = 'https://bam-sdk-configs.bamgrid.com/bam-sdk/v{}/{}/android/v{}/google/tv/prod.json'.format(SDK_VERSION, CLIENT_ID, CLIENT_VERSION)
+CONFIG_URL = 'https://client-sdk-configs.bamgrid.com/bam-sdk/v{}/{}/android/v{}/google/tv/prod.json'.format(SDK_VERSION, CLIENT_ID, CLIENT_VERSION)
 DEVICE_CODE_URL = 'https://www.disneyplus.com/begin'
 
 BAM_PARTNER = 'disney'
@@ -26,13 +26,15 @@ REMOVECONTINUEWATCHING = 'REMOVECONTINUEWATCHING'
 MODAL = 'MODAL'
 CONTAINERS = 'CONTAINERS'
 ACTIONS = 'ACTIONS'
+UPSELL = 'UPSELL'
 
 HEADERS = {
     'User-Agent': 'BAMSDK/v{} ({} {}; v{}/v{}; android; tv)'.format(CLIENT_VERSION, CLIENT_ID, APP_VERSION, SDK_VERSION, CLIENT_VERSION),
-    'x-application-version': 'google',
+    'x-application-version': APP_VERSION,
     'x-bamsdk-platform-id': 'android-tv',
     'x-bamsdk-client-id': CLIENT_ID,
-    'x-bamsdk-platform': 'android-tv',
+    'x-bamsdk-platform': 'android/google/tv',
     'x-bamsdk-version': CLIENT_VERSION,
     'Accept-Encoding': 'gzip',
+    'x-bamsdk-platform': 'android/google/tv',
 }
