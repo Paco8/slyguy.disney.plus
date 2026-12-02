@@ -118,3 +118,68 @@ class DeviceLogin(object):
             if 'urn:dss:event:offDeviceLogin:refresh'.lower() in data['type'].lower():
                 self._token_data = data['data']
                 break
+
+
+EDGE_URL = 'wss://disney.connections.edge.bamgrid.com/dfcc3f/connection'
+
+
+class EventEdge(object):
+    """Plain JSON websocket client for the event-edge (same protocol the web client uses).
+    Subprotocol 'vnd.dss.edge+json'. First frame is urn:dss:event:edge:sdk:authentication:v2 with the access token;
+    the server answers 'authenticated' and then a 'received' for every event sent."""
+
+    def __init__(self, url=None, timeout=10):
+        self._url = url or EDGE_URL
+        self._timeout = timeout
+        self._ws = None
+        self.acks = []
+
+    def connect(self, access_token, session_id, profile_id, source, device, sdk, application):
+        query = '?X-Application-Version={}&X-BAMSDK-Client-ID={}&X-BAMSDK-Platform={}&X-BAMSDK-Version={}'.format(
+            application['version'], sdk['clientId'], sdk['platform'], sdk['version'])
+        headers = dict(HEADERS)
+        self._ws = websocket.create_connection(
+            self._url + query, timeout=self._timeout, suppress_origin=True,
+            subprotocols=['vnd.dss.edge+json'], header=headers)
+
+        self.send({
+            'data': {
+                'sessionId': session_id,
+                'accessToken': access_token,
+                'application': application,
+                'device': device,
+                'sdk': sdk,
+            },
+            'datacontenttype': 'application/json;charset=utf-8',
+            'subject': 'sessionId={},profileId={}'.format(session_id, profile_id),
+            'source': source,
+            'type': 'urn:dss:event:edge:sdk:authentication:v2',
+            'id': str(uuid.uuid4()),
+            'time': arrow.utcnow().format('YYYY-MM-DDTHH:mm:ss.SSS') + 'Z',
+        })
+        msg = self.recv()
+        assert msg.get('type') == 'urn:dss:transport:edge:event:authenticated', 'Auth failed: {}'.format(str(msg)[:300])
+
+    def send(self, payload):
+        self._ws.send(json.dumps(payload, separators=(',', ':'), ensure_ascii=False))
+
+    def recv(self):
+        raw = self._ws.recv()
+        return json.loads(raw) if raw else {}
+
+    def wait_acks(self, count):
+        """Wait for 'count' 'received' acknowledgements from the server."""
+        while len(self.acks) < count:
+            msg = self.recv()
+            if not msg:
+                break
+            if msg.get('type') == 'urn:dss:transport:edge:event:received':
+                self.acks.append(msg.get('data'))
+        return self.acks
+
+    def close(self):
+        try:
+            if self._ws:
+                self._ws.close()
+        except Exception:
+            pass
