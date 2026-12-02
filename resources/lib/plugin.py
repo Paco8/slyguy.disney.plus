@@ -1,9 +1,10 @@
 import json
 import time
+import uuid
 from base64 import b64decode
 
 import arrow
-from slyguy import plugin, gui, userdata, signals, inputstream, monitor
+from slyguy import plugin, gui, userdata, signals, inputstream, monitor, log
 from slyguy.exceptions import PluginError
 from slyguy.constants import KODI_VERSION, NO_RESUME_TAG, ROUTE_RESUME_TAG
 from slyguy.drm import is_wv_secure
@@ -149,8 +150,8 @@ def search(query, page, **kwargs):
 
 @plugin.route()
 @plugin.no_error_gui()
-def callback(media_id, fguid, _time, **kwargs):
-    api.update_resume(media_id, fguid, int(_time))
+def callback(media_id, fguid, _time, session_id=None, action_info=None, playback_info=None, entity_id=None, **kwargs):
+    api.update_resume(media_id, int(_time), session_id=session_id, action_info=action_info, playback_info=playback_info, entity_id=entity_id)
 
 
 @plugin.route()
@@ -758,6 +759,12 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
     resource_id = data['actions'][0]['resourceId']
     available_id = data['actions'][0]['availId']
     upnext_id = data['actions'][0].get('upNextId')
+    # infoBlock of the play action (sent as actionInfoBlock in the playback events)
+    action_info = None
+    for _opt in (data['actions'][0].get('options') or []):
+        if _opt.get('infoBlock'):
+            action_info = _opt['infoBlock']
+            break
     is_linear = data['actions'][0].get('contentType') == 'linear'
 
     player_experience = api.player_experience(available_id)
@@ -805,6 +812,23 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
             api.set_imax(imax)
 
     playback_data = api.playback(resource_id, ia.wv_secure)
+
+    def _find_block(obj, prefix, path=''):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                r = _find_block(v, prefix, path + '/' + str(k))
+                if r: return r
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                r = _find_block(v, prefix, path + '/' + str(i))
+                if r: return r
+        elif isinstance(obj, str) and obj.startswith(prefix):
+            return (path, obj)
+        return None
+
+    # 'Eih1cm46ZXZlbnQ6aW5mb2Jsb2NrOnBsYXliYWNr' = urn:event:infoblock:playback...
+    _found = _find_block(playback_data, 'Eih1cm46ZXZlbnQ6aW5mb2Jsb2NrOnBsYXliYWNr')
+    playback_info = _found[1] if _found else None
 
     # LEGACY RESUME (Remove once legacy browsing removed)
     if not kwargs.get(ROUTE_RESUME_TAG):
@@ -875,10 +899,16 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
 
     if settings.SYNC_PLAYBACK.value:
         telemetry = playback_data['tracking']['telemetry']
+        cb_args = {'media_id': telemetry['mediaId'], 'fguid': telemetry['fguid'], 'session_id': str(uuid.uuid4())}
+        if action_info:
+            cb_args['action_info'] = action_info
+        if playback_info:
+            cb_args['playback_info'] = playback_info
+        cb_args['entity_id'] = deeplink_id
         item.callback = {
             'type':'interval',
             'interval': 30,
-            'callback': plugin.url_for(callback, media_id=telemetry['mediaId'], fguid=telemetry['fguid']),
+            'callback': plugin.url_for(callback, **cb_args),
         }
 
     if settings.getBool('use_ttml2ssa', False):

@@ -1,4 +1,5 @@
 import uuid
+import json
 from time import time
 from contextlib import contextmanager
 
@@ -12,6 +13,7 @@ from . import queries
 from .constants import *
 from .language import _
 from .settings import settings
+
 
 
 class APIError(Error):
@@ -568,30 +570,145 @@ class API(object):
         self._check_errors(playback_data)
         return playback_data
 
-    def update_resume(self, media_id, fguid, playback_time):
+    def update_resume(self, media_id, playback_time, session_id=None, interval=30, action_info=None, playback_info=None, entity_id=None):
+        try:
+            return self._update_resume_ws(media_id, playback_time, session_id, interval, action_info, playback_info, entity_id)
+        except Exception as e:
+            log.warning('Failed to update resume position: {}'.format(e))
+            return False
+
+    def _subscription_id(self):
+        subscription_id = mem_cache.get('subscription_id')
+        if subscription_id:
+            return subscription_id
+
+        try:
+            endpoint = self.get_config()['services']['orchestration']['client']['endpoints']['query']['href']
+            payload = {
+                'operationName': 'SubscriptionQuery',
+                'variables': {},
+                'query': 'query SubscriptionQuery { me { identity { subscriber { subscriptions { id isEntitled } } } } }',
+            }
+            data = self._session.post(endpoint, json=payload).json()
+            self._check_errors(data)
+            subscriptions = data['data']['me']['identity']['subscriber']['subscriptions']
+            subscription_id = next((x['id'] for x in subscriptions if x.get('isEntitled')), None)
+        except Exception as e:
+            log.warning('Failed to get subscription id: {}'.format(e))
+            return None
+
+        if subscription_id:
+            mem_cache.set('subscription_id', subscription_id, expires=60*60)
+        return subscription_id
+
+    def _update_resume_ws(self, media_id, playback_time, session_id, interval, action_info, playback_info, entity_id=None):
+        import os
+        import copy
+        from .ws import EventEdge  # python3 only
+
         self._set_token()
+        profile, session = self.profile()
+        session_id = session_id or self._transaction_id()
+        ns = uuid.UUID(session_id) if len(session_id) == 36 else uuid.uuid4()
+        playhead = int(playback_time) * 1000
+        now_ms = int(time() * 1000)
 
-        payload = [{
-            'server': {
-                'fguid': fguid,
-                'mediaId': media_id,
-                # 'origin': '',
-                # 'host': '',
-                # 'cdn': '',
-                # 'cdnPolicyId': '',
-            },
-            'client': {
-                'event': 'urn:bamtech:api:stream-sample',
-                'timestamp': str(int(time()*1000)),
-                'play_head': playback_time,
-                # 'playback_session_id': str(uuid.uuid4()),
-                # 'interaction_id': str(uuid.uuid4()),
-                # 'bitrate': 4206,
-            },
-        }]
+        # The server only stores the playhead for a properly initialised playback session, so the full startup sequence
+        # (requested -> ready), a 'started' event and the periodic heartbeat are sent over the event-edge websocket,
+        # mirroring the web client. The template holds the static (non user/title specific) fields of those events.
+        with open(os.path.join(os.path.dirname(__file__), 'ws_template.json')) as f:
+            tpl = json.load(f)
+        delta = now_ms - tpl['t0']
 
-        endpoint = self.get_config()['services']['telemetry']['client']['endpoints']['postEvent']['href']
-        return self._session.post(endpoint, json=payload).status_code
+        ov = {
+            'activitySessionId': str(uuid.uuid5(ns, 'activity')),
+            'cpSessionId': str(uuid.uuid5(ns, 'cp')),
+            'interactionId': str(uuid.uuid5(ns, 'interaction')),
+            'pageViewId': str(uuid.uuid5(ns, 'pageview')),
+            'playbackSessionId': session_id,
+            'contentKeys': {'mediaId': media_id},
+            'mediaTitle': 'Kodi - mediaId:{}'.format(media_id),
+        }
+        # The server needs the real subscription to attribute the playhead to the account
+        ov['subscriptionType'] = 'NO_ADS_REQUIRED' if 'DISNEY_PLUS_NO_ADS' in session['entitlements'] else 'ADS_REQUIRED'
+        # The server also requires the session experiments (same format the web client reports)
+        ov['experiments'] = [{
+            'experimentFeatureId': x['featureId'],
+            'experimentId': x['featureId'],
+            'experimentPlatform': 'weapon_x',
+            'variantId': x['variantId'],
+        } for x in session.get('experiments') or []]
+        subscription_id = self._subscription_id()
+        if subscription_id:
+            ov['subscriptionId'] = subscription_id
+        if entity_id:
+            ov['entityId'] = entity_id
+        if action_info:
+            ov['actionInfoBlock'] = action_info
+        if playback_info:
+            ov['playbackInfoBlock'] = playback_info
+
+        def build(data, **extra):
+            d = copy.deepcopy(data)
+            d.update(extra)
+            for k, v in list(d.items()):
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and 1.7e12 < v < 1.9e12:
+                    d[k] = int(v) + delta
+            if d.get('playheadPosition', -1) != -1:
+                d['playheadPosition'] = playhead
+            d.update(ov)
+            return d
+
+        source = 'urn:dss:source:sdk:android:google:tv'
+        application = {'id': 'com.disney.disneyplus', 'name': 'Disney+', 'version': APP_VERSION}
+        device = {'manufacturer': 'NVIDIA', 'model': 'SHIELD Android TV', 'operatingSystem': 'Android v11',
+                  'operatingSystemVersion': '11', 'platformId': 'android-tv', 'brand': 'google', 'os': 'android'}
+        sdk = {'version': CLIENT_VERSION, 'platform': 'android/google/tv', 'clientId': CLIENT_ID, 'deviceFamily': 'android'}
+
+        subject = 'sessionId={},profileId={}'.format(session['sessionId'], profile['id'])
+
+        def envelope(etype, data):
+            return {
+                'data': data,
+                'datacontenttype': 'application/json;charset=utf-8',
+                'subject': subject,
+                'source': source,
+                'type': etype,
+                'id': str(uuid.uuid4()),
+                'time': arrow.utcnow().format("YYYY-MM-DDTHH:mm:ss.SSS") + "Z",
+            }
+
+        events = []
+        started_key = 'ws_started_{}'.format(session_id)
+        if not mem_cache.get(started_key):
+            cur = tpl['startup']
+            events.append(envelope('urn:dss:event:client:playback:startup:v1', build(cur)))
+            for patch in tpl['steps']:
+                cur = dict(cur)
+                cur.update(patch)
+                events.append(envelope('urn:dss:event:client:playback:startup:v1', build(cur)))
+            events.append(envelope('urn:dss:event:client:playback:event:v1', build(
+                tpl['started'], playbackActivity='started')))
+
+        events.append(envelope('urn:dss:event:client:playback:heartbeat:v1', build(
+            tpl['heartbeat'], playbackDuration=int(interval) * 1000, sampleType='periodic', playbackState='playing',
+            monotonicTimestamp=now_ms % 100000000)))
+
+        edge = EventEdge()
+        try:
+            edge.connect(self._session.headers.get('Authorization', '').replace('Bearer ', ''), session['sessionId'],
+                         profile['id'], source, device, sdk, application)
+            for ev in events:
+                edge.send(ev)
+            acks = edge.wait_acks(len(events))
+        finally:
+            edge.close()
+
+        mem_cache.set(started_key, True, expires=60*60*6)
+        errors = [a for a in acks if a.get('error')]
+        log.debug('DISNEY WS: {} events playhead_ms={} acks={} errors={}'.format(
+            len(events), playhead, len(acks), json.dumps(errors)[:500]))
+        return True
 
     def logout(self):
         mem_cache.empty()
