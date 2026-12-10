@@ -1,13 +1,16 @@
 import json
+import sys
 import time
+import uuid
 from base64 import b64decode
 
 import arrow
-from slyguy import plugin, gui, userdata, signals, inputstream, monitor
+from slyguy import plugin, gui, userdata, signals, inputstream, monitor, log
 from slyguy.exceptions import PluginError
-from slyguy.constants import KODI_VERSION, NO_RESUME_TAG, ROUTE_RESUME_TAG
+from slyguy.constants import KODI_VERSION, NO_RESUME_TAG
 from slyguy.drm import is_wv_secure
 
+from . import progress
 from .api import API
 from .constants import *
 from .language import _
@@ -149,8 +152,8 @@ def search(query, page, **kwargs):
 
 @plugin.route()
 @plugin.no_error_gui()
-def callback(media_id, fguid, _time, **kwargs):
-    api.update_resume(media_id, fguid, int(_time))
+def callback(media_id, session_id, _time, **kwargs):
+    api.update_resume(media_id, session_id, int(_time), **kwargs)
 
 
 @plugin.route()
@@ -215,6 +218,11 @@ def _get_actions(data):
 def _get_play_path(**kwargs):
     if not kwargs:
         return None
+
+    if settings.SYNC_PLAYBACK.value:
+        # kodi would otherwise offer its own resume point for the play path (and the listitem resume
+        # would be as stale as the cached listing); the position is read in the play route instead
+        kwargs[NO_RESUME_TAG] = True
 
     profile_id = userdata.get('profile_id')
     if profile_id:
@@ -595,18 +603,17 @@ def suggested(deeplink_id, **kwargs):
 
 
 def _add_progress(user_state, item):
-    if not user_state or not settings.SYNC_PLAYBACK.value:
+    if not user_state or not item.playable or not settings.SYNC_PLAYBACK.value:
         return
 
-    if user_state['progress']['progressPercentage'] == 100:
-        item.info['playcount'] = 1
+    completed, in_progress = progress.list_state(user_state, item.info.get('duration') or 0)
 
-    elif user_state['progress']['progressPercentage'] > 0:
-        item.info['playcount'] = 0
-        if 'secondsRemaining' in user_state['progress']:
-            item.resume_from = int(item.info['duration'] - user_state['progress']['secondsRemaining'])
-        else:
-            item.resume_from = int(user_state['progress']['progressPercentage']/100.0 * item.info['duration'])
+    # Hulu's shape: a watched tick when finished, else a 1 second sentinel resume point (which kodi draws
+    # as in progress) while there is progress left. The real position is read in the play route.
+    item.info['playcount'] = 1 if completed else None
+    item.resume_from = 1 if not completed and in_progress else None
+    # the play path carries _noresume, which slyguy auto-detects and would use to zero the sentinel above
+    item.no_resume = False
 
 
 def _get_art(row):
@@ -754,11 +761,12 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
     else:
         data = api.deeplink(deeplink_id.replace('entity-', ''), action='playback')
 
-    deeplink_id = data['actions'][0]['deeplinkId'].replace('entity-', '')
-    resource_id = data['actions'][0]['resourceId']
-    available_id = data['actions'][0]['availId']
-    upnext_id = data['actions'][0].get('upNextId')
-    is_linear = data['actions'][0].get('contentType') == 'linear'
+    playback_action = data['actions'][0]
+    deeplink_id = playback_action['deeplinkId'].replace('entity-', '')
+    resource_id = playback_action['resourceId']
+    available_id = playback_action['availId']
+    upnext_id = playback_action.get('upNextId')
+    is_linear = playback_action.get('contentType') == 'linear'
 
     player_experience = api.player_experience(available_id)
     program_type = player_experience['analytics']['programType']
@@ -804,14 +812,30 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
         if imax != profile['attributes']['playbackSettings']['preferImaxEnhancedVersion']:
             api.set_imax(imax)
 
-    playback_data = api.playback(resource_id, ia.wv_secure)
+    playback_session_id = str(uuid.uuid4())
+    playback_data = api.playback(resource_id, ia.wv_secure, playback_session_id=playback_session_id)
+    log.debug('Playhead: {}'.format(playback_data.get('playhead')))
 
-    # LEGACY RESUME (Remove once legacy browsing removed)
-    if not kwargs.get(ROUTE_RESUME_TAG):
-        if content_id and settings.SYNC_PLAYBACK.value and NO_RESUME_TAG in kwargs and playback_data['playhead']['status'] == 'PlayheadFound':
-            item.resume_from = plugin.resume_from(playback_data['playhead']['position'])
+    # The resume point comes from the playback response, never from the listitem (a cached listing can
+    # offer an old one). 'resume:true' means kodi's dialog asked and the user said yes, so just use the
+    # fresh position; otherwise nothing was offered and this is the only prompt.
+    playhead = playback_data.get('playhead') or {}
+    position = int(playhead.get('position') or 0)
+    if (not is_linear and settings.SYNC_PLAYBACK.value and playhead.get('status') == 'PlayheadFound'
+            and position >= RESUME_MIN_POSITION):
+        resume_arg = sys.argv[3].lower() if len(sys.argv) > 3 else ''
+
+        if resume_arg == 'resume:true':
+            item.resume_from = position
+        else:
+            item.resume_from = plugin.resume_from(position)
             if item.resume_from == -1:
                 return
+
+        # slyguy pops the resume point when kodi says resume:true and trusts kodi to seek - insist on
+        # seeking to what the service says instead
+        item.force_resume = True
+        log.debug('Resume {}s from playhead {}s'.format(item.resume_from, position))
 
     if is_linear:
         url = playback_data['stream']['sources'][0]['slide']['url']
@@ -873,12 +897,31 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
         info = _get_info(upnext)
         item.play_next = {'next_file': info['playpath']}
 
-    if settings.SYNC_PLAYBACK.value:
+    if settings.SYNC_PLAYBACK.value and not is_linear:
         telemetry = playback_data['tracking']['telemetry']
+        qoe = playback_data['tracking'].get('qoe') or {}
+        action_info = ''
+        for option in playback_action.get('options') or []:
+            if option.get('infoBlock'):
+                action_info = option['infoBlock']
+                break
+
         item.callback = {
             'type':'interval',
-            'interval': 30,
-            'callback': plugin.url_for(callback, media_id=telemetry['mediaId'], fguid=telemetry['fguid']),
+            'interval': progress.INTERVAL,
+            'callback': plugin.url_for(callback,
+                media_id = telemetry['mediaId'],
+                session_id = playback_session_id,
+                entity_id = deeplink_id,
+                action_info = action_info,
+                playback_info = qoe.get('playbackInfoBlock') or '',
+                pbo_version = qoe.get('pboVersion') or '',
+                fguid = telemetry.get('fguid') or '',
+                title = playback_action.get('internalTitle') or '',
+                stream_url = url,
+                duration_ms = int((item.info.get('duration') or 0) * 1000),
+                started_at = int(time.time() * 1000),
+            ),
         }
 
     return item
@@ -887,10 +930,9 @@ def _play(family_id=None, content_id=None, deeplink_id=None, channel_id=None, **
 @plugin.route()
 def login(**kwargs):
     options = [
-       [_.EMAIL_PASSWORD, _email_password],
+        [_.EMAIL_PASSWORD, _email_password],
+        [_.DEVICE_CODE, _device_code],
     ]
-    if KODI_VERSION >= 19: # Python3 only due to aes lib
-        options.insert(0, [_.DEVICE_CODE, _device_code])
 
     index = 0 if len(options) == 1 else gui.context_menu([x[0] for x in options])
     if index == -1 or not options[index][1]():

@@ -8,10 +8,11 @@ from slyguy.exceptions import Error
 
 import arrow
 
-from . import queries
+from . import progress, queries
 from .constants import *
 from .language import _
 from .settings import settings
+from .ws import DeviceLogin
 
 
 class APIError(Error):
@@ -197,8 +198,6 @@ class API(object):
 
     @contextmanager
     def device_login(self):
-        from .ws import DeviceLogin # python3 only
-
         sdk_data, region = self.register_device()
 
         payload = {
@@ -479,7 +478,7 @@ class API(object):
             },
             'datacontenttype': 'application/json;charset=utf-8',
             'subject': 'sessionId={},profileId={}'.format(session['sessionId'], profile['id']),
-            'source': 'urn:dss:source:sdk:android:google:tv',
+            'source': EDGE_SOURCE,
             'type': 'urn:dss:event:cs:user-content-actions:preference:v1:watchlist',
             'schemaurl': 'https://github.bamtech.co/schema-registry/schema-registry-client-signals/blob/series/0.X.X/smithy/dss/cs/event/user-content-actions/preference/v1/watchlist.smithy',
             'id': str(uuid.uuid4()),
@@ -501,7 +500,7 @@ class API(object):
             },
             'datacontenttype': 'application/json;charset=utf-8',
             'subject': 'sessionId={},profileId={}'.format(session['sessionId'], profile['id']),
-            'source': 'urn:dss:source:sdk:android:google:tv',
+            'source': EDGE_SOURCE,
             'type': 'urn:dss:event:cs:user-content-actions:preference:v1:watch-history-preference',
             'schemaurl': 'https://github.bamtech.co/schema-registry/schema-registry-client-signals/blob/series/1.X.X/smithy/dss/cs/event/user-content-actions/preference/v1/watch-history-preference.smithy',
             'id': str(uuid.uuid4()),
@@ -513,7 +512,7 @@ class API(object):
         self._check_errors(data)
         return not any([x['error'] is not None for x in data])
 
-    def playback(self, resource_id, wv_secure=False):
+    def playback(self, resource_id, wv_secure=False, playback_session_id=None):
         self._set_token()
         headers = {'accept': 'application/vnd.media-service+json', 'authorization': userdata.get('access_token'), 'x-dss-feature-filtering': 'true'}
 
@@ -562,36 +561,63 @@ class API(object):
         if not wv_secure:
             payload['playback']['attributes']['resolution'] = {'max': ['1280x720']}
 
+        if playback_session_id:
+            # the app sends the session it reports progress with, the server ties the playhead to it
+            payload['playback']['tracking'] = {'playbackSessionId': playback_session_id}
+
         scenario = 'ctr-high' if wv_secure else 'ctr-regular'
         endpoint = self._endpoint(self.get_config()['services']['media']['client']['endpoints']['mediaPayload']['href'].format(scenario=scenario))
         playback_data = self._session.post(endpoint, headers=headers, json=payload).json()
         self._check_errors(playback_data)
         return playback_data
 
-    def update_resume(self, media_id, fguid, playback_time):
+    def update_resume(self, media_id, session_id, playback_time, **kwargs):
+        playback_time = int(playback_time)
+        if playback_time <= 0:
+            # nothing has played yet, a 0 playhead would wipe any resume point on disney+
+            return
+
         self._set_token()
+        profile, session = self.profile()
+        ctx = progress.context(session_id, session, profile['id'] if profile else None, media_id,
+                               subscription_id=self.subscription_id(), **kwargs)
 
-        payload = [{
-            'server': {
-                'fguid': fguid,
-                'mediaId': media_id,
-                # 'origin': '',
-                # 'host': '',
-                # 'cdn': '',
-                # 'cdnPolicyId': '',
-            },
-            'client': {
-                'event': 'urn:bamtech:api:stream-sample',
-                'timestamp': str(int(time()*1000)),
-                'play_head': playback_time,
-                # 'playback_session_id': str(uuid.uuid4()),
-                # 'interaction_id': str(uuid.uuid4()),
-                # 'bitrate': 4206,
-            },
-        }]
+        started = userdata.get('progress_session_id') == session_id
+        events = progress.build_events(ctx, playback_time * 1000, first=not started)
 
-        endpoint = self.get_config()['services']['telemetry']['client']['endpoints']['postEvent']['href']
-        return self._session.post(endpoint, json=payload).status_code
+        endpoint = self.get_config()['services']['httpEnvelope']['client']['endpoints']['send']['href']
+        self._session.post(endpoint.replace('{condition}', 'valid'), json=progress.envelope(events)).raise_for_status()
+
+        userdata.set('progress_session_id', session_id)
+        log.debug('Saved playhead {}s for media {} ({} events)'.format(playback_time, media_id, len(events)))
+
+    def subscription_id(self):
+        subscription_id = userdata.get('subscription_id')
+        if subscription_id and userdata.get('subscription_id_expires', 0) > time():
+            return subscription_id
+
+        try:
+            self._set_token()
+            payload = {
+                'operationName': 'SubscriptionQuery',
+                'variables': {},
+                'query': queries.SUBSCRIPTIONS,
+            }
+            endpoint = self.get_config()['services']['orchestration']['client']['endpoints']['query']['href']
+            data = self._session.post(endpoint, json=payload).json()
+            self._check_errors(data)
+            identity = (data.get('data') or {}).get('me', {}).get('identity') or {}
+            rows = (identity.get('subscriber') or {}).get('subscriptions') or []
+            subscription_id = next((row['id'] for row in rows if row.get('isEntitled')), None)
+        except Exception as e:
+            log.warning('Failed to get subscription id: {}'.format(e))
+            return None
+
+        if subscription_id:
+            userdata.set('subscription_id', subscription_id)
+            userdata.set('subscription_id_expires', int(time() + 24*60*60))
+
+        return subscription_id
 
     def logout(self):
         mem_cache.empty()
@@ -599,4 +625,7 @@ class API(object):
         userdata.delete('expires')
         userdata.delete('refresh_token')
         userdata.delete('feature_flags')
+        userdata.delete('subscription_id')
+        userdata.delete('subscription_id_expires')
+        userdata.delete('progress_session_id')
         self.new_session()
