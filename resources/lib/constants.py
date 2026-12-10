@@ -9,6 +9,11 @@ CONFIG_URL = 'https://client-sdk-configs.bamgrid.com/bam-sdk/v{}/{}/android/v{}/
 DEVICE_CODE_URL = 'https://www.disneyplus.com/begin'
 
 BAM_PARTNER = 'disney'
+EDGE_SOURCE = 'urn:dss:source:sdk:android:google:tv'
+
+# a playhead below this is not worth a marker or a resume prompt (slyguy's house value)
+RESUME_MIN_POSITION = 60
+
 BRANDS_ID = '552e2219-3eba-4bbd-94df-e99fca24553a'
 CONTINUE_WATCHING_ID = '76aed686-1837-49bd-b4f5-5d2a27c0c8d4'
 SUGGESTED_ID = '3cd8f37d-5480-46fb-9eeb-5002123abe53'
